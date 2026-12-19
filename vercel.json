@@ -6,7 +6,7 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 60,
-      "includeFiles": "{dist/**,assets/**,routes/**,database.js,database-schema.js,server.js,media-storage.js,demo-workspace.js,demo-sql.js,realtime-schema.js}"
+      "includeFiles": "{dist/**,assets/**,routes/**,database.js,database-schema.js,server.js,media-storage.js,demo-workspace.js,demo-sql.js,realtime-schema.js,remote-database.js}"
     }
   },
   "rewrites": [

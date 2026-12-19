@@ -10,13 +10,15 @@ if (process.env.VERCEL && !/^(libsql|https):\/\//i.test(remoteUrl)) {
 if (isRemote && !process.env.TURSO_AUTH_TOKEN) {
     throw new Error("TURSO_AUTH_TOKEN is required for the hosted SQLite database.");
 }
-const Database = isRemote ? require("libsql") : require("better-sqlite3");
+const { openRemoteDatabase } = require("./remote-database");
 const db = isRemote
-    ? new Database(remoteUrl, { authToken: process.env.TURSO_AUTH_TOKEN })
-    : new Database(process.env.DB_PATH || path.join(__dirname, "jiscampus.db"));
+    ? openRemoteDatabase(remoteUrl, process.env.TURSO_AUTH_TOKEN)
+    : new (require("better-sqlite3"))(process.env.DB_PATH || path.join(__dirname, "jiscampus.db"));
 
-if (!isRemote) db.pragma("journal_mode = WAL");
-db.pragma("foreign_keys = ON");
+if (!isRemote) {
+    db.pragma("journal_mode = WAL");
+    db.pragma("foreign_keys = ON");
+}
 
 // The import command installs the complete schema before the first deployment.
 // Avoid running dozens of DDL statements on every serverless cold start.
