@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const { createClient } = require("@libsql/client");
 const { openLocalDemoDatabase } = require("../demo-workspace");
 const { PREFIX, scopeDemoSql } = require("../demo-sql");
+const { realtimeStatements } = require("../realtime-schema");
 
 const demo = process.argv.includes("--demo");
 const shared = demo && process.argv.includes("--shared");
@@ -58,7 +59,8 @@ async function importDatabase() {
         // One server-side batch avoids holding an interactive transaction open
         // during a series of network round trips.
         const statements = source.transaction(() => {
-            const schema = source.prepare("SELECT name, type, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid").all();
+            const schema = source.prepare("SELECT name, type, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid").all()
+                .filter(entry => entry.name !== "realtime_state" && !entry.name.startsWith("rt_"));
             const tables = schema.filter(entry => entry.type === "table");
             const batch = tables.map(entry => entry.sql);
             for (const entry of tables) {
@@ -107,6 +109,7 @@ async function importDatabase() {
     }
     const violations = (await target.execute("PRAGMA foreign_key_check")).rows;
     if (violations.length) throw new Error("Imported data contains foreign key violations.");
+    await target.batch(realtimeStatements(shared ? PREFIX : ""), "write");
     await execute("UPDATE app_schema SET version = 1 WHERE id = 1 AND version = 0");
     console.log(demo ? "Demo workspace import complete. Open the sign-in page and select Demo Student or Demo Admin."
         : "Database import complete. Existing accounts can sign in with their current passwords.");

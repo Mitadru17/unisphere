@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useLiveUpdates } from "../lib/useLiveUpdates";
 import * as Dialog from "@radix-ui/react-dialog";
 import { motion } from "motion/react";
 import {
@@ -194,13 +195,16 @@ export function CommunityWorkspace() {
         });
     };
 
-    const loadPosts = useCallback(async (reset = true, filterOverride?: FeedFilter) => {
-        setPostsLoading(true);
+    const postsRequest = useRef(0);
+    const loadPosts = useCallback(async (reset = true, filterOverride?: FeedFilter, background = false) => {
+        const request = ++postsRequest.current;
+        if (!background) setPostsLoading(true);
         const activeFilter = filterOverride ?? feedFilter;
         const offset = reset ? 0 : posts.length;
         const res = await api<{ posts: Post[]; hasMore: boolean }>(
             `/api/posts?limit=20&offset=${offset}&filter=${encodeURIComponent(activeFilter)}`
         );
+        if (request !== postsRequest.current) return;
         setPostsLoading(false);
         if (res.ok && res.data.success) {
             setPosts(prev => (reset ? res.data.posts : [...prev, ...res.data.posts]));
@@ -235,6 +239,7 @@ export function CommunityWorkspace() {
         if (res.ok && res.data.success) {
             setConversations(res.data.conversations || []);
             setTotalUnreadMessages(Number(res.data.totalUnread || 0));
+            setActiveConversation(current => current ? res.data.conversations.find(c => c.id === current.id) || current : current);
         }
     }, []);
 
@@ -456,17 +461,36 @@ export function CommunityWorkspace() {
         };
     }, []);
 
-    // Visibility-aware background refresh for conversations & notifications (stopped cleanly on unmount/logout)
+    const liveConnected = useLiveUpdates(Boolean(user), topics => {
+        if (topics.has("chat")) void loadConversations();
+        if (topics.has("notifications")) void loadNotifications();
+        if (topics.has("friends")) void loadFriends();
+        if (topics.has("stories")) void loadStories();
+        if (topics.has("events")) void loadEvents();
+        if (topics.has("clubs")) void loadClubs();
+        if (topics.has("feed")) {
+            if (view === "feed") void loadPosts(true, undefined, true);
+            if (view === "photos" || view === "videos") void loadMedia(view);
+            if (view === "saved") void loadSaved();
+        }
+        if (topics.has("saved") && view === "saved") void loadSaved();
+        if (topics.has("marketplace") && view === "marketplace") void loadMarketplace();
+        if (topics.has("files") && view === "files") void loadFiles();
+        if (topics.has("lost-found") && view === "lost-found") void loadLostFound();
+    });
+
+    // A low-rate fallback for networks that interrupt event streaming.
     useEffect(() => {
-        if (!user) return;
+        if (!user || liveConnected) return;
         const timer = window.setInterval(() => {
             if (document.visibilityState === "visible") {
                 loadConversations();
                 loadNotifications();
+                loadFriends();
             }
-        }, 12000);
+        }, 5000);
         return () => window.clearInterval(timer);
-    }, [user?.id, loadConversations, loadNotifications]);
+    }, [user?.id, liveConnected, loadConversations, loadNotifications, loadFriends]);
 
     /* =================================================
        MUTATION HANDLERS
@@ -501,14 +525,27 @@ export function CommunityWorkspace() {
         const key = `fr-${targetId}`;
         if (busyIds[key]) return;
         setBusyIds(b => ({ ...b, [key]: true }));
+        const candidate = suggestions.find(person => person.id === targetId);
+        if (candidate) {
+            setSuggestions(prev => prev.filter(person => person.id !== targetId));
+            setOutgoingRequests(prev => [...prev.filter(person => person.id !== targetId), { ...candidate, requested_at: new Date().toISOString() }]);
+        }
+        setViewedProfile(prev => prev?.id === targetId ? { ...prev, relationship: "outgoing_pending" } : prev);
         const res = await api<{ status: string }>("/api/friends/request", { method: "POST", body: { userId: targetId } });
         setBusyIds(b => ({ ...b, [key]: false }));
         if (res.ok && res.data.success) {
             toast(res.data.message || "Friend request updated.", "success");
-            await loadFriends();
-            if (view === "profile" && profileUserId === targetId) await loadProfile(targetId);
+            void loadFriends();
+            if (view === "profile" && profileUserId === targetId) void loadProfile(targetId);
         } else {
+            if (candidate) {
+                setOutgoingRequests(prev => prev.filter(person => person.id !== targetId));
+                setSuggestions(prev => prev.some(person => person.id === targetId) ? prev : [candidate, ...prev]);
+            }
+            setViewedProfile(prev => prev?.id === targetId ? { ...prev, relationship: "none" } : prev);
             toast(res.data.message || "Could not send request.", "error");
+            void loadFriends();
+            if (view === "profile" && profileUserId === targetId) void loadProfile(targetId);
         }
     };
 
@@ -516,14 +553,27 @@ export function CommunityWorkspace() {
         const key = `fr-${requesterId}`;
         if (busyIds[key]) return;
         setBusyIds(b => ({ ...b, [key]: true }));
+        const candidate = incomingRequests.find(person => person.id === requesterId);
+        if (candidate) {
+            setIncomingRequests(prev => prev.filter(person => person.id !== requesterId));
+            if (action === "accept") setFriends(prev => [...prev.filter(person => person.id !== requesterId), { ...candidate, connected_at: new Date().toISOString() }]);
+        }
+        setViewedProfile(prev => prev?.id === requesterId ? { ...prev, relationship: action === "accept" ? "friends" : "none" } : prev);
         const res = await api("/api/friends/respond", { method: "POST", body: { userId: requesterId, action } });
         setBusyIds(b => ({ ...b, [key]: false }));
         if (res.ok && res.data.success) {
             toast(action === "accept" ? "Friend request accepted." : "Request declined.", "success");
-            await loadFriends();
-            if (view === "profile" && profileUserId === requesterId) await loadProfile(requesterId);
+            void loadFriends();
+            if (view === "profile" && profileUserId === requesterId) void loadProfile(requesterId);
         } else {
+            if (candidate) {
+                setFriends(prev => prev.filter(person => person.id !== requesterId));
+                setIncomingRequests(prev => prev.some(person => person.id === requesterId) ? prev : [candidate, ...prev]);
+            }
+            setViewedProfile(prev => prev?.id === requesterId ? { ...prev, relationship: "incoming_pending" } : prev);
             toast(res.data.message || "Could not respond to request.", "error");
+            void loadFriends();
+            if (view === "profile" && profileUserId === requesterId) void loadProfile(requesterId);
         }
     };
 
@@ -732,7 +782,7 @@ export function CommunityWorkspace() {
                                     </h1>
                                     <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--college-lime)] text-[var(--college-lime-ink)] font-mono text-[10px] font-semibold uppercase tracking-[0.06em]">
                                         <span className="w-1.5 h-1.5 rounded-full bg-[var(--college-lime-ink)] animate-pulse" />
-                                        Live
+                                        {liveConnected ? "Live" : "Syncing"}
                                     </span>
                                 </div>
                                 <div className="flex items-center gap-1 p-1 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-subtle)] overflow-x-auto no-scrollbar" role="tablist" aria-label="Feed filters">
@@ -1305,6 +1355,7 @@ export function CommunityWorkspace() {
                                 {activeConversation ? (
                                     <ChatWindow
                                         key={activeConversation.id}
+                                        liveConnected={liveConnected}
                                         user={user}
                                         conversation={activeConversation}
                                         fullScreen
@@ -1416,6 +1467,7 @@ export function CommunityWorkspace() {
                 <div className="hidden md:block fixed right-6 bottom-6 z-50 w-[380px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-float)] overflow-hidden">
                     <ChatWindow
                         key={activeConversation.id}
+                        liveConnected={liveConnected}
                         user={user}
                         conversation={activeConversation}
                         onClose={() => setActiveConversation(null)}

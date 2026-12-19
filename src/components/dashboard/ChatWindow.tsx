@@ -3,10 +3,12 @@ import { ArrowLeft, LogOut, RefreshCw, Send, Trash2, UserPlus, Users, X } from "
 import { apiJson, formatChatTime, getTwoLetterInitials } from "../../lib/api";
 import type { ChatMessage, Conversation, ConversationMember, PersonSummary, User } from "../../lib/types";
 import { Avatar, ModalDialog, useToast } from "../ui";
+import { LIVE_EVENT, type LiveTopic } from "../../lib/useLiveUpdates";
 
 interface Props {
     user: User;
     conversation: Conversation;
+    liveConnected?: boolean;
     fullScreen?: boolean;
     onClose: () => void;
     onOpenProfile: (userId: number) => void;
@@ -17,6 +19,7 @@ interface Props {
 export function ChatWindow({
     user,
     conversation,
+    liveConnected = false,
     fullScreen = false,
     onClose,
     onOpenProfile,
@@ -31,15 +34,20 @@ export function ChatWindow({
     const [loading, setLoading] = useState(true);
     const [draft, setDraft] = useState("");
     const [sending, setSending] = useState(false);
+    const [pendingMessage, setPendingMessage] = useState("");
     const [membersOpen, setMembersOpen] = useState(false);
     const [friends, setFriends] = useState<PersonSummary[]>([]);
     const bottomRef = useRef<HTMLDivElement | null>(null);
     const messageListRef = useRef<HTMLDivElement | null>(null);
     const latestId = useRef(0);
     const refreshing = useRef(false);
+    const queuedRefresh = useRef(false);
 
-    const loadMessages = useCallback(async (background = false) => {
-        if (refreshing.current) return;
+    const loadMessages: (background?: boolean) => Promise<void> = useCallback(async (background = false) => {
+        if (refreshing.current) {
+            if (background) queuedRefresh.current = true;
+            return;
+        }
         refreshing.current = true;
         if (!background) setLoading(true);
         try {
@@ -47,7 +55,7 @@ export function ChatWindow({
                 messages: ChatMessage[];
                 members: ConversationMember[];
                 hasMore: boolean;
-            }>(`/api/conversations/${conversation.id}/messages`);
+            }>(`/api/conversations/${conversation.id}/messages${background && latestId.current ? `?afterId=${latestId.current}&limit=80` : ""}`);
             const received = data.messages || [];
             const newest = received.at(-1)?.id || 0;
             const hasNew = newest > latestId.current;
@@ -61,36 +69,49 @@ export function ChatWindow({
             setMembers(data.members || []);
             if (!background) setHasMore(Boolean(data.hasMore));
             if (hasNew || !background) {
+                latestId.current = Math.max(latestId.current, newest);
                 await apiJson(`/api/conversations/${conversation.id}/read`, {
                     method: "POST",
                     body: { lastMessageId: newest }
                 });
-                latestId.current = Math.max(latestId.current, newest);
                 onRefreshConversations();
                 if (!background || atBottom) window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "auto" }), 50);
             }
+            if (background && received.length === 80) queuedRefresh.current = true;
         } catch (err) {
             if (!background) toast((err as Error).message || "Could not load messages.", "error");
         } finally {
             refreshing.current = false;
             if (!background) setLoading(false);
+            if (queuedRefresh.current) {
+                queuedRefresh.current = false;
+                void loadMessages(true);
+            }
         }
     }, [conversation.id, onRefreshConversations, toast]);
 
     useEffect(() => {
         loadMessages();
+    }, [loadMessages]);
+
+    useEffect(() => {
         const timer = window.setInterval(() => {
-            if (document.visibilityState === "visible") void loadMessages(true);
-        }, 4000);
+            if (!liveConnected && document.visibilityState === "visible") void loadMessages(true);
+        }, 3500);
+        const liveUpdate = (event: Event) => {
+            if ((event as CustomEvent<Set<LiveTopic>>).detail.has("chat")) void loadMessages(true);
+        };
         const refresh = () => {
             if (document.visibilityState === "visible") void loadMessages(true);
         };
         document.addEventListener("visibilitychange", refresh);
+        window.addEventListener(LIVE_EVENT, liveUpdate);
         return () => {
             window.clearInterval(timer);
             document.removeEventListener("visibilitychange", refresh);
+            window.removeEventListener(LIVE_EVENT, liveUpdate);
         };
-    }, [loadMessages]);
+    }, [loadMessages, liveConnected]);
 
     const loadOlder = async () => {
         if (!messages.length || loadingOlder) return;
@@ -127,19 +148,24 @@ export function ChatWindow({
     const handleSend = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!draft.trim() || sending) return;
+        const body = draft.trim();
         setSending(true);
+        setPendingMessage(body);
+        setDraft("");
+        requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: "auto" }));
         try {
             const res = await apiJson<{ message: ChatMessage }>(`/api/conversations/${conversation.id}/messages`, {
                 method: "POST",
-                body: { body: draft.trim() }
+                body: { body }
             });
             setMessages(prev => prev.some(message => message.id === res.message.id) ? prev : [...prev, res.message]);
-            setDraft("");
             onRefreshConversations();
             window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 30);
         } catch (err) {
+            setDraft(current => current || body);
             toast((err as Error).message || "Could not send message.", "error");
         } finally {
+            setPendingMessage("");
             setSending(false);
         }
     };
@@ -243,7 +269,7 @@ export function ChatWindow({
             <div ref={messageListRef} className="flex-1 overflow-y-auto p-4 space-y-3">
                 {loading ? (
                     <p className="text-xs text-[var(--ink-muted)] text-center py-8">Loading conversation…</p>
-                ) : messages.length === 0 ? (
+                ) : messages.length === 0 && !pendingMessage ? (
                     <p className="text-xs text-[var(--ink-muted)] text-center py-10">
                         Say hello to start the conversation.
                     </p>
@@ -280,6 +306,14 @@ export function ChatWindow({
                                 </div>
                             );
                         })}
+                        {pendingMessage && (
+                            <div className="flex justify-end">
+                                <div className="max-w-[78%] rounded-2xl px-3.5 py-2 text-[13.5px] bg-[var(--accent-primary)] text-white opacity-70">
+                                    <p className="m-0 whitespace-pre-wrap break-words">{pendingMessage}</p>
+                                    <p className="text-[10px] m-0 mt-1 text-white/75">Sending…</p>
+                                </div>
+                            </div>
+                        )}
                         <div ref={bottomRef} />
                     </>
                 )}

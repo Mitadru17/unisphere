@@ -110,6 +110,7 @@ function openLocalDemoDatabase() {
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");
     initializeSchema(db);
+    require("./realtime-schema").installRealtimeSchema(db);
     if (!isDemoWorkspace(db)) {
         if (db.prepare("SELECT id FROM users LIMIT 1").get()) throw new Error("Demo database must be empty.");
         seedDemo(db);

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useLiveUpdates } from "../lib/useLiveUpdates";
 import { ArrowLeft, ArrowsClockwise, SignOut, Star } from "@phosphor-icons/react";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { api, formatRelativeTime } from "../lib/api";
@@ -91,6 +92,12 @@ function AdminContent() {
     useEffect(() => {
         if (tab === "reports") loadReports();
     }, [tab, loadReports]);
+    useLiveUpdates(true, topics => {
+        if (topics.has("admin") || topics.has("clubs")) {
+            void loadAll();
+            if (tab === "reports") void loadReports();
+        }
+    });
 
     const switchTab = (next: AdminTab) => {
         setTab(next);

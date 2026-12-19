@@ -28,5 +28,6 @@ if (isRemote) {
 }
 
 require("./database-schema").initializeSchema(db);
+require("./realtime-schema").installRealtimeSchema(db);
 
 module.exports = db;

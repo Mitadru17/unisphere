@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { LIVE_EVENT, type LiveTopic } from "../../lib/useLiveUpdates";
 import {
     ArrowLeft,
     Camera,
@@ -107,8 +108,8 @@ export function ClubsWorkspaceView({
         }
     }, [initialClubId]);
 
-    const loadClubDetail = useCallback(async (clubId: number) => {
-        setDetailLoading(true);
+    const loadClubDetail = useCallback(async (clubId: number, background = false) => {
+        if (!background) setDetailLoading(true);
         try {
             const [detailRes, postsRes] = await Promise.all([
                 apiJson<{
@@ -125,11 +126,13 @@ export function ClubsWorkspaceView({
             setChannels(detailRes.channels || []);
             setClubPosts(postsRes.posts || []);
 
-            setEditName(detailRes.club.name);
-            setEditDesc(detailRes.club.description || "");
-            setEditCat(detailRes.club.category || "General");
-            setEditColor(detailRes.club.accent_color || "#5849E8");
-            setEditMembersCanPost(Boolean(detailRes.club.members_can_post));
+            if (!background) {
+                setEditName(detailRes.club.name);
+                setEditDesc(detailRes.club.description || "");
+                setEditCat(detailRes.club.category || "General");
+                setEditColor(detailRes.club.accent_color || "#5849E8");
+                setEditMembersCanPost(Boolean(detailRes.club.members_can_post));
+            }
 
             if (detailRes.channels?.length) {
                 setActiveChannelId(prev =>
@@ -139,10 +142,12 @@ export function ClubsWorkspaceView({
                 setActiveChannelId(null);
             }
         } catch (err) {
-            toast((err as Error).message || "Unable to open club.", "error");
-            setSelectedClubId(null);
+            if (!background) {
+                toast((err as Error).message || "Unable to open club.", "error");
+                setSelectedClubId(null);
+            }
         } finally {
-            setDetailLoading(false);
+            if (!background) setDetailLoading(false);
         }
     }, [toast]);
 
@@ -172,6 +177,16 @@ export function ClubsWorkspaceView({
             setChannelMessages([]);
         }
     }, [selectedClubId, activeChannelId, detailClub?.joined, loadChannelMessages]);
+
+    useEffect(() => {
+        const update = (event: Event) => {
+            if (!selectedClubId || !(event as CustomEvent<Set<LiveTopic>>).detail.has("clubs")) return;
+            void loadClubDetail(selectedClubId, true);
+            if (activeChannelId && detailClub?.joined) void loadChannelMessages(selectedClubId, activeChannelId);
+        };
+        window.addEventListener(LIVE_EVENT, update);
+        return () => window.removeEventListener(LIVE_EVENT, update);
+    }, [selectedClubId, activeChannelId, detailClub?.joined, loadClubDetail, loadChannelMessages]);
 
     useEffect(() => {
         const q = memberSearch.trim();

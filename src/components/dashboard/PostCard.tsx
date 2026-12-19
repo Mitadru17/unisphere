@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { motion } from "motion/react";
 import {
@@ -17,6 +17,7 @@ import {
 import { apiJson, formatFileSize, formatRelativeTime } from "../../lib/api";
 import type { Liker, Post, PostComment, User } from "../../lib/types";
 import { Avatar, Badge, useToast } from "../ui";
+import { LIVE_EVENT, type LiveTopic } from "../../lib/useLiveUpdates";
 
 interface Props {
     post: Post;
@@ -54,8 +55,24 @@ export function PostCard({
     const [loadingComments, setLoadingComments] = useState(false);
     const [commentText, setCommentText] = useState("");
     const [sendingComment, setSendingComment] = useState(false);
+    const updatingLike = useRef(false);
+    const updatingSave = useRef(false);
+
+    useEffect(() => {
+        if (!commentsOpen) return;
+        const refresh = (event: Event) => {
+            if (!(event as CustomEvent<Set<LiveTopic>>).detail.has("feed")) return;
+            apiJson<{ comments: PostComment[] }>(`/api/posts/${post.id}/comments`)
+                .then(result => setComments(result.comments || []))
+                .catch(() => {});
+        };
+        window.addEventListener(LIVE_EVENT, refresh);
+        return () => window.removeEventListener(LIVE_EVENT, refresh);
+    }, [commentsOpen, post.id]);
 
     const handleLike = async () => {
+        if (updatingLike.current) return;
+        updatingLike.current = true;
         const nextLiked = !post.liked_by_me;
         const nextCount = Math.max(0, post.like_count + (nextLiked ? 1 : -1));
         onPatchPost(post.id, { liked_by_me: nextLiked, like_count: nextCount });
@@ -66,10 +83,14 @@ export function PostCard({
             onPatchPost(post.id, { liked_by_me: res.liked, like_count: res.like_count });
         } catch {
             onPatchPost(post.id, { liked_by_me: post.liked_by_me, like_count: post.like_count });
+        } finally {
+            updatingLike.current = false;
         }
     };
 
     const handleSave = async () => {
+        if (updatingSave.current) return;
+        updatingSave.current = true;
         const nextSaved = !post.saved_by_me;
         onPatchPost(post.id, { saved_by_me: nextSaved });
         try {
@@ -78,6 +99,8 @@ export function PostCard({
             toast(res.saved ? "Saved to your bookmarks." : "Removed from saved.", "info");
         } catch {
             onPatchPost(post.id, { saved_by_me: post.saved_by_me });
+        } finally {
+            updatingSave.current = false;
         }
     };
 

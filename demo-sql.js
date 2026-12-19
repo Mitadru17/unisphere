@@ -7,7 +7,7 @@ const DEMO_TABLES = new Set([
     "user_blocks", "conversations", "conversation_members", "messages", "stories",
     "story_views", "campus_files", "marketplace_listings", "club_channels",
     "club_channel_messages", "club_posts", "club_post_likes", "club_post_comments",
-    "auth_challenges", "upload_objects", "upload_chunks", "app_schema", "demo_workspace"
+    "auth_challenges", "upload_objects", "upload_chunks", "app_schema", "demo_workspace", "realtime_state"
 ]);
 const PREFIX = "demo_";
 const referenceKeywords = new Set(["FROM", "JOIN", "INTO", "UPDATE", "REFERENCES", "TABLE"]);

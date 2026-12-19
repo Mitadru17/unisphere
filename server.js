@@ -870,6 +870,62 @@ app.get("/api/test", (_req, res) => {
     }
 });
 
+// The database records compact, recipient-scoped revisions. Streaming those
+// revisions works across Vercel instances without a separate realtime service.
+app.get("/api/live", requireLogin, (req, res) => {
+    const { userId, token, isAdmin } = req.userSession;
+    const query = db.prepare(`
+        SELECT topic, SUM(revision) AS revision
+        FROM realtime_state
+        WHERE recipient IN (0, ?) AND (topic != 'admin' OR ? = 1)
+          AND EXISTS (
+            SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.token = ? AND s.expires_at > ? AND u.account_status = 'approved' AND u.email_verified = 1
+          )
+        GROUP BY topic
+    `);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+    res.write("retry: 1000\n\n");
+    let closed = false;
+    let timer;
+    let last = "";
+    let heartbeat = Date.now();
+    const deadline = Date.now() + 45000;
+    const close = () => {
+        closed = true;
+        clearTimeout(timer);
+        if (!res.writableEnded) res.end();
+    };
+    res.on("close", close);
+    const poll = () => {
+        if (closed || Date.now() >= deadline) return close();
+        try {
+            const rows = query.all(userId, isAdmin ? 1 : 0, token, Date.now());
+            if (!rows.length) {
+                res.write("event: signed-out\ndata: {}\n\n");
+                return close();
+            }
+            const current = JSON.stringify(Object.fromEntries(rows.map(row => [row.topic, Number(row.revision)])));
+            if (current !== last) {
+                res.write("data: " + current + "\n\n");
+                last = current;
+                heartbeat = Date.now();
+            } else if (Date.now() - heartbeat > 10000) {
+                res.write(": heartbeat\n\n");
+                heartbeat = Date.now();
+            }
+            timer = setTimeout(poll, 1200);
+        } catch (error) {
+            console.error("Live update error:", error.message);
+            close();
+        }
+    };
+    poll();
+});
+
 /* =====================================================
    AUTH: REGISTER, OTP, ONBOARDING, LOGIN, LOGOUT, RESET
 ===================================================== */
@@ -1098,8 +1154,8 @@ app.post("/api/demo-login", (req, res) => {
     const now = Date.now();
     db.prepare("UPDATE stories SET created_at = ?, expires_at = ? WHERE media_url IN ('/uploads/stories/demo-campus-story.jpg', '/uploads/stories/demo-campus-tour.mp4') AND expires_at <= ?")
         .run(now, now + 86400000, now);
-    db.prepare("UPDATE events SET event_date = date('now', '+2 days') WHERE title = 'Coding Club: Project Jam' AND event_date < date('now')").run();
-    db.prepare("UPDATE events SET event_date = date('now', '+4 days') WHERE title = 'Campus Photography Walk' AND event_date < date('now')").run();
+    db.prepare(`UPDATE events SET event_date = CASE WHEN title = 'Coding Club: Project Jam' THEN date('now', '+2 days') ELSE date('now', '+4 days') END
+        WHERE title IN ('Coding Club: Project Jam', 'Campus Photography Walk') AND event_date < date('now')`).run();
     const session = createSession(user);
     clearCookie(res, "jis_onboarding");
     setCookie(res, "jis_session", session.token);
@@ -2063,7 +2119,7 @@ app.post("/api/posts/:id/like", requireLogin, (req, res) => {
             WHERE pl.post_id = ? AND u.account_status = 'approved'
         `).get(postId).count;
 
-        return res.json({ success: true, liked, count });
+        return res.json({ success: true, liked, count, like_count: count });
     } catch (error) {
         console.error("Like post error:", error.message);
         return res.status(500).json({ success: false, message: "Unable to update like." });

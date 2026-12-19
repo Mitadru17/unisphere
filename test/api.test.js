@@ -216,6 +216,63 @@ test("1. Legacy schema migration preserves existing rows and adds new columns/ta
     }
 });
 
+test("Live stream delivers friend requests and chat changes from another session", async () => {
+    const student = new Client();
+    const admin = new Client();
+    const studentLogin = await student.request("/api/demo-login", { method: "POST", body: { role: "student" } });
+    const adminLogin = await admin.request("/api/demo-login", { method: "POST", body: { role: "admin" } });
+    assert.equal(studentLogin.status, 200);
+    assert.equal(adminLogin.status, 200);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    let reader;
+    try {
+        const response = await fetch(baseUrl + "/api/live", { headers: { Cookie: student.cookieHeader() }, signal: controller.signal });
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get("content-type"), /text\/event-stream/);
+        reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const snapshot = async () => {
+            while (true) {
+                const newline = buffer.indexOf("\n");
+                if (newline >= 0) {
+                    const line = buffer.slice(0, newline);
+                    buffer = buffer.slice(newline + 1);
+                    if (line.startsWith("data: ")) return JSON.parse(line.slice(6));
+                    continue;
+                }
+                const part = await reader.read();
+                assert.equal(part.done, false, "Live stream closed unexpectedly");
+                buffer += decoder.decode(part.value, { stream: true });
+            }
+        };
+        const baseline = await snapshot();
+        const request = await admin.request("/api/friends/request", { method: "POST", body: { userId: studentLogin.data.user.id } });
+        assert.equal(request.status, 201);
+        const changed = await snapshot();
+        assert.ok(changed.friends > baseline.friends);
+        assert.ok(changed.notifications > baseline.notifications);
+        const friends = await student.request("/api/friends");
+        assert.ok(friends.data.incoming.some(person => person.id === adminLogin.data.user.id));
+
+        const direct = await admin.request("/api/conversations/direct", { method: "POST", body: { userId: studentLogin.data.user.id } });
+        assert.equal(direct.status, 200);
+        const conversation = direct.data.conversation.id;
+        const sent = await admin.request(`/api/conversations/${conversation}/messages`, { method: "POST", body: { body: "Live message from another session" } });
+        assert.equal(sent.status, 201);
+        const next = await snapshot();
+        assert.ok(next.chat > changed.chat);
+        const delta = await student.request(`/api/conversations/${conversation}/messages?afterId=${sent.data.message.id - 1}`);
+        assert.equal(delta.status, 200);
+        assert.equal(delta.data.messages[0].body, "Live message from another session");
+    } finally {
+        clearTimeout(timeout);
+        controller.abort();
+        await reader?.cancel().catch(() => {});
+    }
+});
+
 test("2. Static isolation blocks server files, DB, and unauthenticated uploads", async () => {
     const guest = new Client();
     assert.equal((await guest.request("/server.js")).status, 404);

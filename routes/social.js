@@ -243,6 +243,16 @@ module.exports = function attachSocialRoutes(app, ctx) {
        FRIENDSHIPS, DIRECTORY & BLOCKING
     ===================================================== */
 
+    // Resolve mutual counts in SQLite, instead of a remote round trip per person.
+    const mutualCountSql = `
+        (SELECT COUNT(*) FROM friendships a
+         JOIN friendships b ON
+           CASE WHEN a.requester_id = ? THEN a.addressee_id ELSE a.requester_id END =
+           CASE WHEN b.requester_id = u.id THEN b.addressee_id ELSE b.requester_id END
+         WHERE a.status = 'accepted' AND (a.requester_id = ? OR a.addressee_id = ?)
+           AND b.status = 'accepted' AND (b.requester_id = u.id OR b.addressee_id = u.id))
+    `;
+
     function mapPersonSummary(viewerId, u) {
         return {
             id: u.id,
@@ -253,55 +263,41 @@ module.exports = function attachSocialRoutes(app, ctx) {
             semester: u.semester,
             profile_picture: u.profile_picture,
             is_online: isOnlineForViewer(u),
-            mutual_count: getMutualCount(viewerId, u.id)
+            mutual_count: Number(u.mutual_count ?? getMutualCount(viewerId, u.id))
         };
     }
 
     app.get("/api/friends", requireLogin, (req, res) => {
         try {
             const me = req.userSession.userId;
-
-            const friends = db.prepare(`
+            const relationships = db.prepare(`
                 SELECT u.id, u.full_name, u.handle, u.department, u.course, u.semester,
-                       u.profile_picture, u.last_active_at, u.pref_presence, f.updated_at AS connected_at
+                       u.profile_picture, u.last_active_at, u.pref_presence,
+                       f.requester_id, f.status, f.created_at, f.updated_at,
+                       ${mutualCountSql} AS mutual_count
                 FROM friendships f
-                INNER JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END
-                WHERE f.status = 'accepted'
-                  AND (f.requester_id = ? OR f.addressee_id = ?)
+                JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END
+                WHERE (f.requester_id = ? OR f.addressee_id = ?)
                   AND u.account_status = 'approved'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM user_blocks ub WHERE
+                    (ub.blocker_id = ? AND ub.blocked_id = u.id) OR (ub.blocker_id = u.id AND ub.blocked_id = ?)
+                  )
                 ORDER BY u.full_name ASC
-            `).all(me, me, me)
-                .filter(u => !isBlockedBetween(me, u.id))
-                .map(u => ({ ...mapPersonSummary(me, u), connected_at: normalizeTimestamp(u.connected_at) }));
-
-            const incoming = db.prepare(`
-                SELECT u.id, u.full_name, u.handle, u.department, u.course, u.semester,
-                       u.profile_picture, u.last_active_at, u.pref_presence, f.created_at AS requested_at
-                FROM friendships f
-                INNER JOIN users u ON u.id = f.requester_id
-                WHERE f.addressee_id = ? AND f.status = 'pending' AND u.account_status = 'approved'
-                ORDER BY f.created_at DESC
-            `).all(me)
-                .filter(u => !isBlockedBetween(me, u.id))
-                .map(u => ({ ...mapPersonSummary(me, u), requested_at: normalizeTimestamp(u.requested_at) }));
-
-            const outgoing = db.prepare(`
-                SELECT u.id, u.full_name, u.handle, u.department, u.course, u.semester,
-                       u.profile_picture, u.last_active_at, u.pref_presence, f.created_at AS requested_at
-                FROM friendships f
-                INNER JOIN users u ON u.id = f.addressee_id
-                WHERE f.requester_id = ? AND f.status = 'pending' AND u.account_status = 'approved'
-                ORDER BY f.created_at DESC
-            `).all(me)
-                .filter(u => !isBlockedBetween(me, u.id))
-                .map(u => ({ ...mapPersonSummary(me, u), requested_at: normalizeTimestamp(u.requested_at) }));
-
+            `).all(me, me, me, me, me, me, me, me);
+            const friends = relationships.filter(u => u.status === "accepted")
+                .map(u => ({ ...mapPersonSummary(me, u), connected_at: normalizeTimestamp(u.updated_at) }));
+            const pending = relationships.filter(u => u.status === "pending")
+                .sort((a, b) => b.created_at.localeCompare(a.created_at));
+            const incoming = pending.filter(u => u.requester_id !== me)
+                .map(u => ({ ...mapPersonSummary(me, u), requested_at: normalizeTimestamp(u.created_at) }));
+            const outgoing = pending.filter(u => u.requester_id === me)
+                .map(u => ({ ...mapPersonSummary(me, u), requested_at: normalizeTimestamp(u.created_at) }));
             const suggestions = db.prepare(`
                 SELECT u.id, u.full_name, u.handle, u.department, u.course, u.semester,
-                       u.profile_picture, u.last_active_at, u.pref_presence
+                       u.profile_picture, u.last_active_at, u.pref_presence, ${mutualCountSql} AS mutual_count
                 FROM users u
-                WHERE u.id != ?
-                  AND u.account_status = 'approved'
+                WHERE u.id != ? AND u.account_status = 'approved'
                   AND NOT EXISTS (
                       SELECT 1 FROM friendships f
                       WHERE (f.requester_id = ? AND f.addressee_id = u.id)
@@ -312,27 +308,15 @@ module.exports = function attachSocialRoutes(app, ctx) {
                       WHERE (ub.blocker_id = ? AND ub.blocked_id = u.id)
                          OR (ub.blocker_id = u.id AND ub.blocked_id = ?)
                   )
-                ORDER BY u.created_at DESC
-                LIMIT 12
-            `).all(me, me, me, me, me).map(u => mapPersonSummary(me, u));
-
+                ORDER BY u.created_at DESC LIMIT 12
+            `).all(me, me, me, me, me, me, me, me).map(u => mapPersonSummary(me, u));
             const blocked = db.prepare(`
                 SELECT u.id, u.full_name, u.department, u.course, u.profile_picture, ub.created_at AS blocked_at
                 FROM user_blocks ub
                 INNER JOIN users u ON u.id = ub.blocked_id
-                WHERE ub.blocker_id = ?
-                ORDER BY ub.created_at DESC
+                WHERE ub.blocker_id = ? ORDER BY ub.created_at DESC
             `).all(me).map(u => ({ ...u, blocked_at: normalizeTimestamp(u.blocked_at) }));
-
-            return res.json({
-                success: true,
-                friends,
-                incoming,
-                outgoing,
-                suggestions,
-                blocked,
-                pendingCount: incoming.length
-            });
+            return res.json({ success: true, friends, incoming, outgoing, suggestions, blocked, pendingCount: incoming.length });
         } catch (error) {
             console.error("Friends load error:", error.message);
             return res.status(500).json({ success: false, message: "Could not load friends." });
@@ -347,7 +331,7 @@ module.exports = function attachSocialRoutes(app, ctx) {
 
             const rows = db.prepare(`
                 SELECT u.id, u.full_name, u.handle, u.department, u.course, u.semester,
-                       u.profile_picture, u.last_active_at, u.pref_presence
+                       u.profile_picture, u.last_active_at, u.pref_presence, ${mutualCountSql} AS mutual_count
                 FROM users u
                 WHERE u.id != ?
                   AND u.account_status = 'approved'
@@ -357,7 +341,7 @@ module.exports = function attachSocialRoutes(app, ctx) {
                          OR (ub.blocker_id = u.id AND ub.blocked_id = ?)
                   )
                 ORDER BY u.full_name ASC
-            `).all(me, me, me);
+            `).all(me, me, me, me, me, me);
 
             const rels = db.prepare(`
                 SELECT requester_id, addressee_id, status
@@ -534,92 +518,64 @@ module.exports = function attachSocialRoutes(app, ctx) {
        DIRECT MESSAGES & CHAT GROUPS (DISTINCT FROM CLUBS)
     ===================================================== */
 
-    function hydrateConversation(conv, viewerId) {
-        const lastMsg = db.prepare(`
-            SELECT m.id, m.sender_id, m.body, m.created_at, u.full_name AS sender_name
-            FROM messages m
-            LEFT JOIN users u ON u.id = m.sender_id
-            WHERE m.conversation_id = ?
-            ORDER BY m.id DESC
-            LIMIT 1
-        `).get(conv.id);
+    function conversationRows(viewerId, conversationId = null) {
+        return db.prepare(`
+            SELECT c.id, c.kind, c.name, c.avatar_color, c.updated_at, cm.role AS my_role,
+                (SELECT COUNT(*) FROM messages AS unread WHERE unread.conversation_id = c.id
+                 AND unread.id > cm.last_read_message_id AND unread.sender_id != ?) AS unread_count,
+                lm.id AS last_id, lm.sender_id AS last_sender_id, lm.body AS last_body,
+                lm.created_at AS last_created_at, sender.full_name AS last_sender_name,
+                peer.id AS peer_id, peer.full_name AS peer_name, peer.handle AS peer_handle,
+                peer.department AS peer_department, peer.course AS peer_course,
+                peer.profile_picture AS peer_picture, peer.last_active_at, peer.pref_presence,
+                pm.last_read_message_id AS peer_last_read_id,
+                (SELECT COUNT(*) FROM conversation_members AS members WHERE members.conversation_id = c.id) AS member_count
+            FROM conversations c
+            JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = ?
+            LEFT JOIN conversation_members pm ON pm.conversation_id = c.id AND pm.user_id != ? AND c.kind = 'direct'
+            LEFT JOIN users peer ON peer.id = pm.user_id
+            LEFT JOIN messages lm ON lm.id = (SELECT id FROM messages WHERE conversation_id = c.id ORDER BY id DESC LIMIT 1)
+            LEFT JOIN users sender ON sender.id = lm.sender_id
+            WHERE (? IS NULL OR c.id = ?)
+              AND (c.kind = 'group' OR (peer.id IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM user_blocks ub WHERE
+                    (ub.blocker_id = ? AND ub.blocked_id = peer.id) OR (ub.blocker_id = peer.id AND ub.blocked_id = ?)
+              )))
+            ORDER BY c.updated_at DESC, c.id DESC
+        `).all(viewerId, viewerId, viewerId, conversationId, conversationId, viewerId, viewerId);
+    }
 
-        const myMem = db.prepare(`
-            SELECT role, last_read_message_id FROM conversation_members
-            WHERE conversation_id = ? AND user_id = ?
-        `).get(conv.id, viewerId);
-
-        const myLastRead = Number(myMem?.last_read_message_id || 0);
-        const unreadCount = db.prepare(`
-            SELECT COUNT(*) AS count FROM messages
-            WHERE conversation_id = ? AND id > ? AND sender_id != ?
-        `).get(conv.id, myLastRead, viewerId).count;
-
+    function formatConversation(row) {
         const base = {
-            id: conv.id,
-            kind: conv.kind,
-            name: conv.name,
-            avatar_color: conv.avatar_color || "#4338CA",
-            my_role: myMem?.role || "member",
-            unread_count: Number(unreadCount || 0),
-            updated_at: normalizeTimestamp(conv.updated_at),
-            last_message: lastMsg
-                ? {
-                    id: lastMsg.id,
-                    sender_id: lastMsg.sender_id,
-                    sender_name: lastMsg.sender_name,
-                    body: lastMsg.body,
-                    created_at: normalizeTimestamp(lastMsg.created_at)
-                }
-                : null
+            id: row.id, kind: row.kind, name: row.name, avatar_color: row.avatar_color || "#4338CA",
+            my_role: row.my_role || "member", unread_count: Number(row.unread_count || 0),
+            updated_at: normalizeTimestamp(row.updated_at),
+            last_message: row.last_id ? {
+                id: row.last_id, sender_id: row.last_sender_id, sender_name: row.last_sender_name,
+                body: row.last_body, created_at: normalizeTimestamp(row.last_created_at)
+            } : null
         };
-
-        if (conv.kind === "direct") {
-            const peer = db.prepare(`
-                SELECT u.id, u.full_name, u.handle, u.department, u.course, u.profile_picture,
-                       u.last_active_at, u.pref_presence, cm.last_read_message_id
-                FROM conversation_members cm
-                INNER JOIN users u ON u.id = cm.user_id
-                WHERE cm.conversation_id = ? AND cm.user_id != ?
-                LIMIT 1
-            `).get(conv.id, viewerId);
-
-            if (!peer || isBlockedBetween(viewerId, peer.id)) return null;
-            return {
-                ...base,
-                name: peer.full_name || "JIS Student",
-                peer: {
-                    id: peer.id,
-                    full_name: peer.full_name,
-                    handle: peer.handle || null,
-                    department: peer.department,
-                    course: peer.course,
-                    profile_picture: peer.profile_picture,
-                    is_online: isOnlineForViewer(peer)
-                },
-                peer_last_read_id: Number(peer.last_read_message_id || 0)
-            };
-        }
-
-        const memberCount = db.prepare("SELECT COUNT(*) AS count FROM conversation_members WHERE conversation_id = ?").get(conv.id).count;
-        return {
+        if (row.kind === "direct") return {
             ...base,
-            member_count: Number(memberCount || 0)
+            name: row.peer_name || "JIS Student",
+            peer: {
+                id: row.peer_id, full_name: row.peer_name, handle: row.peer_handle || null,
+                department: row.peer_department, course: row.peer_course, profile_picture: row.peer_picture,
+                is_online: isOnlineForViewer(row)
+            },
+            peer_last_read_id: Number(row.peer_last_read_id || 0)
         };
+        return { ...base, member_count: Number(row.member_count || 0) };
+    }
+
+    function hydrateConversation(conv, viewerId) {
+        const row = conversationRows(viewerId, conv.id)[0];
+        return row ? formatConversation(row) : null;
     }
 
     app.get("/api/conversations", requireLogin, (req, res) => {
         try {
-            const me = req.userSession.userId;
-            const rows = db.prepare(`
-                SELECT c.*
-                FROM conversations c
-                INNER JOIN conversation_members cm ON cm.conversation_id = c.id
-                WHERE cm.user_id = ?
-                ORDER BY c.updated_at DESC, c.id DESC
-            `).all(me);
-
-            const conversations = rows.map(c => hydrateConversation(c, me)).filter(Boolean);
+            const conversations = conversationRows(req.userSession.userId).map(formatConversation);
             const totalUnread = conversations.reduce((sum, c) => sum + c.unread_count, 0);
             return res.json({ success: true, conversations, totalUnread });
         } catch (error) {
@@ -722,38 +678,25 @@ module.exports = function attachSocialRoutes(app, ctx) {
             if (!Number.isInteger(convId) || convId <= 0) {
                 return res.status(400).json({ success: false, message: "Invalid conversation ID." });
             }
-            const membership = db.prepare("SELECT * FROM conversation_members WHERE conversation_id = ? AND user_id = ?").get(convId, me);
-            if (!membership) {
-                return res.status(403).json({ success: false, message: "You are not a member of this conversation." });
-            }
-            const conv = db.prepare("SELECT * FROM conversations WHERE id = ?").get(convId);
-            const hydrated = hydrateConversation(conv, me);
+            const hydrated = hydrateConversation({ id: convId }, me);
             if (!hydrated) {
                 return res.status(403).json({ success: false, message: "Conversation unavailable." });
             }
 
             const beforeId = Number(req.query.beforeId || 0);
+            const afterId = beforeId > 0 ? 0 : Math.max(0, Number(req.query.afterId) || 0);
             const limit = Math.min(Math.max(Number(req.query.limit) || 40, 1), 80);
 
-            const rows = beforeId > 0
-                ? db.prepare(`
-                    SELECT m.*, u.full_name AS sender_name, u.profile_picture AS sender_picture
-                    FROM messages m
-                    LEFT JOIN users u ON u.id = m.sender_id
-                    WHERE m.conversation_id = ? AND m.id < ?
-                    ORDER BY m.id DESC
-                    LIMIT ?
-                `).all(convId, beforeId, limit)
-                : db.prepare(`
-                    SELECT m.*, u.full_name AS sender_name, u.profile_picture AS sender_picture
-                    FROM messages m
-                    LEFT JOIN users u ON u.id = m.sender_id
-                    WHERE m.conversation_id = ?
-                    ORDER BY m.id DESC
-                    LIMIT ?
-                `).all(convId, limit);
+            const rows = db.prepare(`
+                SELECT m.*, u.full_name AS sender_name, u.profile_picture AS sender_picture
+                FROM messages m
+                LEFT JOIN users u ON u.id = m.sender_id
+                WHERE m.conversation_id = ? AND (? <= 0 OR m.id < ?) AND (? <= 0 OR m.id > ?)
+                ORDER BY m.id ${afterId > 0 ? "ASC" : "DESC"}
+                LIMIT ?
+            `).all(convId, beforeId, beforeId, afterId, afterId, limit);
 
-            const messages = rows.reverse().map(m => ({
+            const messages = (afterId > 0 ? rows : rows.reverse()).map(m => ({
                 ...m,
                 created_at: normalizeTimestamp(m.created_at)
             }));

@@ -14,6 +14,8 @@ The import refuses to overwrite an existing hosted database. Keep the database t
 
 The hosted site supports uploads up to 4 MiB in a request to fit Vercel's function payload limit. Uploaded media is stored in the database and remains available across instances. Local development retains the existing larger file limits.
 
+The deployed API runs in Mumbai, next to the hosted database. Live campus and chat updates use an authenticated server-sent event stream. For an existing hosted installation, run `npm run db:migrate-realtime` before deploying the realtime changes. New database imports install the realtime schema automatically.
+
 ### Presenting the campus demo
 
 Open `/auth/login.html` and click **Demo Student** or **Demo Admin**. No password is needed. Both use a sample workspace with nine campus posts, chats, notifications, study files, photos and video, stories, clubs, events, marketplace listings, lost-and-found, and accounts and reviews waiting for moderation.
