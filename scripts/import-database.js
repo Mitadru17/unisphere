@@ -3,10 +3,12 @@ const path = require("node:path");
 const fs = require("node:fs");
 const { createClient } = require("@libsql/client");
 const { openLocalDemoDatabase } = require("../demo-workspace");
+const { PREFIX, scopeDemoSql } = require("../demo-sql");
 
 const demo = process.argv.includes("--demo");
-const url = demo && process.env.DEMO_DATABASE_URL ? process.env.DEMO_DATABASE_URL : process.env.TURSO_DATABASE_URL;
-const token = demo && process.env.DEMO_DATABASE_URL ? process.env.DEMO_AUTH_TOKEN : process.env.TURSO_AUTH_TOKEN;
+const shared = demo && process.argv.includes("--shared");
+const url = demo && !shared && process.env.DEMO_DATABASE_URL ? process.env.DEMO_DATABASE_URL : process.env.TURSO_DATABASE_URL;
+const token = demo && !shared && process.env.DEMO_DATABASE_URL ? process.env.DEMO_AUTH_TOKEN : process.env.TURSO_AUTH_TOKEN;
 if (!url || !token) throw new Error("Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in .env first.");
 
 delete process.env.TURSO_DATABASE_URL;
@@ -15,6 +17,11 @@ const localFile = process.env.DB_PATH || path.join(__dirname, "..", "jiscampus.d
 if (!demo && !fs.existsSync(localFile)) throw new Error("Local SQLite database not found: " + localFile);
 const source = demo ? openLocalDemoDatabase() : require("../database");
 const target = createClient({ url, authToken: token });
+const scope = shared ? scopeDemoSql : sql => sql;
+const execute = sql => target.execute(scope(sql));
+const batchWrite = statements => target.batch(statements.map(statement => typeof statement === "string"
+    ? scope(statement)
+    : { ...statement, sql: scope(statement.sql) }), "write");
 const root = process.env.UPLOADS_DIR || path.join(__dirname, "..", "uploads");
 const ignored = new Set(["sessions", "onboarding_grants", "password_resets", "auth_challenges", "app_schema", "upload_objects", "upload_chunks"]);
 const quote = name => '"' + name.replaceAll('"', '""') + '"';
@@ -28,11 +35,22 @@ const referencedMedia = `
 `;
 
 async function importDatabase() {
-    const existing = (await target.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")).rows;
+    const allTables = (await target.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")).rows;
+    if (shared && (!allTables.some(row => row.name === "app_schema")
+        || (await target.execute("SELECT version FROM app_schema WHERE id = 1")).rows[0]?.version !== 1)) {
+        throw new Error("Shared demo import requires the existing campus database.");
+    }
+    const existing = shared
+        ? allTables.filter(row => row.name.startsWith(PREFIX)).map(row => ({ name: row.name.slice(PREFIX.length) }))
+        : allTables;
     if (existing.length) {
         const version = existing.some(row => row.name === "app_schema")
-            ? (await target.execute("SELECT version FROM app_schema WHERE id = 1")).rows[0]?.version
+            ? (await execute("SELECT version FROM app_schema WHERE id = 1")).rows[0]?.version
             : undefined;
+        if (shared && version === 1 && existing.some(row => row.name === "demo_workspace")) {
+            console.log("Shared demo workspace is already initialized.");
+            return;
+        }
         if (version !== 0) throw new Error("The destination already contains a database. Import into an empty database to preserve existing data.");
         if (existing.some(row => row.name === "demo_workspace") !== demo) throw new Error("The unfinished import belongs to a different workspace.");
         console.log("Resuming the unfinished media import.");
@@ -57,13 +75,13 @@ async function importDatabase() {
             batch.push("INSERT INTO app_schema (id, version) VALUES (1, 0)");
             return batch;
         })();
-        await target.batch(statements, "write");
+        await batchWrite(statements);
     }
 
     // Each file is imported atomically, in a separate batch. Retrying an
     // interrupted import keeps completed files and the original rows intact.
-    const { rows: urls } = await target.execute(referencedMedia);
-    const imported = new Set((await target.execute("SELECT path FROM upload_objects")).rows.map(row => row.path));
+    const { rows: urls } = await execute(referencedMedia);
+    const imported = new Set((await execute("SELECT path FROM upload_objects")).rows.map(row => row.path));
     for (const { url: mediaUrl } of urls) {
         if (!mediaUrl?.startsWith("/uploads/")) continue;
         const key = mediaUrl.slice(9);
@@ -85,11 +103,11 @@ async function importDatabase() {
         for (let offset = 0, part = 0; offset < data.length; offset += chunkSize, part++) {
             batch.push({ sql: "INSERT INTO upload_chunks (path, part, data) VALUES (?, ?, ?)", args: [key, part, data.subarray(offset, offset + chunkSize)] });
         }
-        await target.batch(batch, "write");
+        await batchWrite(batch);
     }
     const violations = (await target.execute("PRAGMA foreign_key_check")).rows;
     if (violations.length) throw new Error("Imported data contains foreign key violations.");
-    await target.execute("UPDATE app_schema SET version = 1 WHERE id = 1 AND version = 0");
+    await execute("UPDATE app_schema SET version = 1 WHERE id = 1 AND version = 0");
     console.log(demo ? "Demo workspace import complete. Open the sign-in page and select Demo Student or Demo Admin."
         : "Database import complete. Existing accounts can sign in with their current passwords.");
 }

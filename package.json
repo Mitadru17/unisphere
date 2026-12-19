@@ -9,7 +9,8 @@
     "test": "node --test test/*.test.js",
     "db:seed-demo": "node scripts/seed-demo.js",
     "db:import": "node scripts/import-database.js",
-    "db:import-demo": "node scripts/import-database.js --demo"
+    "db:import-demo": "node scripts/import-database.js --demo",
+    "db:import-demo-shared": "node scripts/import-database.js --demo --shared"
   },
   "keywords": [],
   "author": "",

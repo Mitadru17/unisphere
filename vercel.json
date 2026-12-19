@@ -4,7 +4,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.js": {
-      "includeFiles": "{dist/**,assets/**,routes/**,database.js,database-schema.js,server.js,media-storage.js,demo-workspace.js}"
+      "includeFiles": "{dist/**,assets/**,routes/**,database.js,database-schema.js,server.js,media-storage.js,demo-workspace.js,demo-sql.js}"
     }
   },
   "rewrites": [

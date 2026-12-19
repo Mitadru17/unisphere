@@ -22,7 +22,7 @@ Local development creates the isolated `jiscampus-demo.db` automatically on firs
 
 For a Vercel presentation using a single hosted database, point `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` at an empty database and run `npm run db:import-demo` instead of the regular import. The resulting website is a demo workspace with both roles.
 
-To offer demo buttons alongside a real student database on Vercel, create a separate hosted database and configure `DEMO_DATABASE_URL` and `DEMO_AUTH_TOKEN`. Run `npm run db:import-demo` once to populate it. These two optional variables must also be present in the Vercel project. The demo admin cannot access the real student database.
+To offer demo buttons alongside real campus accounts on Vercel, run `npm run db:import-demo-shared` once using the existing campus database connection. This creates dedicated demo tables while preserving the existing campus tables. The demo role uses only those tables. Alternatively, configure `DEMO_DATABASE_URL` and `DEMO_AUTH_TOKEN` for a separate hosted database and run `npm run db:import-demo`.
 
 ## Quick Start
 

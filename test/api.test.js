@@ -60,6 +60,12 @@ process.env.ADMIN_EMAIL = "admin@jis.test";
 if (process.env.TEST_HOSTED_DRIVER === "1") {
     require("../database").close();
     delete require.cache[require.resolve("../database")];
+    const { execFileSync } = require("node:child_process");
+    const { pathToFileURL } = require("node:url");
+    execFileSync(process.execPath, [path.join(__dirname, "../scripts/import-database.js"), "--demo", "--shared"], {
+        env: { ...process.env, TURSO_DATABASE_URL: pathToFileURL(dbFile).href, TURSO_AUTH_TOKEN: "local-test-only" },
+        stdio: "pipe"
+    });
     process.env.TURSO_DATABASE_URL = dbFile;
     process.env.TURSO_AUTH_TOKEN = "local-test-only";
 }
@@ -181,6 +187,9 @@ test("Demo student and admin can showcase populated features in an isolated work
     assert.equal(uploaded.status, 200);
 
     const users = await admin.request("/api/admin/users");
+    const reports = await admin.request("/api/admin/reports");
+    assert.equal(reports.status, 200);
+    assert.equal(reports.data.success, true);
     const pending = users.data.pendingUsers.find(user => user.email === "new-student@unisphere.example");
     assert.ok(pending);
     assert.equal((await admin.request("/api/admin/users/status", { method: "PATCH", body: { userId: pending.id, status: "approved" } })).status, 200);

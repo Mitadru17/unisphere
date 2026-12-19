@@ -10,6 +10,7 @@ const multer = require("multer");
 const { AsyncLocalStorage } = require("node:async_hooks");
 const primaryDb = require("./database");
 const { DEMO_STUDENT, DEMO_ADMIN, isDemoWorkspace, openLocalDemoDatabase } = require("./demo-workspace");
+const { createScopedDemoDatabase } = require("./demo-sql");
 const { createMediaStorage } = require("./media-storage");
 
 const requestDatabase = new AsyncLocalStorage();
@@ -28,6 +29,16 @@ function getDemoDatabase() {
         candidate.pragma("foreign_keys = ON");
         demoDb = candidate;
         return demoDb;
+    }
+    if (process.env.TURSO_DATABASE_URL && primaryDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'demo_app_schema'").get()) {
+        const version = primaryDb.prepare("SELECT version FROM demo_app_schema WHERE id = 1").get()?.version;
+        if (version === 1) {
+            const Database = require("libsql");
+            const connection = new Database(process.env.TURSO_DATABASE_URL, { authToken: process.env.TURSO_AUTH_TOKEN });
+            connection.pragma("foreign_keys = ON");
+            demoDb = createScopedDemoDatabase(connection);
+            return demoDb;
+        }
     }
     if (process.env.VERCEL) return null;
     demoDb = openLocalDemoDatabase();
